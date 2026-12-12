@@ -384,27 +384,24 @@ clipped to the window between WIN-START and WIN-END."
       (indent-guide-remove win-start win-end)
 
       (if indent-guide-recursive
-          (progn
-            ;; single-pass, all guides visible in the viewport
-            (let ((guides (indent-guide--compute-guides win-start win-end)))
-              ;; walk down the viewport exactly once.
-              (save-excursion
-                (goto-char win-start)
-                (beginning-of-line)
-                (let ((ln win-start-line))
-                  (while (<= ln win-end-line)
-                    ;; for the current line, apply all guides that intersect it
-                    (dolist (g guides)
-                      (let ((col    (nth 0 g))
-                            (lstart (nth 1 g))
-                            (lend   (nth 2 g)))
-                        (when (and (> col indent-guide-threshold)
-                                   (>= ln lstart)
-                                   (<= ln lend))
-                          (indent-guide--make-overlay ln col lstart lend))))
-                    (forward-line 1)
-                    (setq ln (1+ ln)))))
-              (remove-overlays (point) (point) 'category 'indent-guide)))
+          ;; single-pass, all guides visible in the viewport
+          (let ((guides (indent-guide--compute-guides win-start win-end)))
+            ;; walk down the viewport exactly once.
+            (save-excursion
+              (goto-char win-start)
+              (beginning-of-line)
+              (let ((ln win-start-line))
+                (while (<= ln win-end-line)
+                  ;; for the current line, apply all guides that intersect it
+                  (dolist (g guides)
+                    (cl-destructuring-bind (col lstart lend) g
+                      (when (and (> col indent-guide-threshold)
+                                 (>= ln lstart)
+                                 (<= ln lend))
+                        (indent-guide--make-overlay ln col lstart lend))))
+                  (forward-line 1)
+                  (setq ln (1+ ln)))))
+            (remove-overlays (point) (point) 'category 'indent-guide))
 
         ;; original non-recursive path (unchanged logic, optimized rendering)
         (let (draw-start-pos)
@@ -423,7 +420,7 @@ clipped to the window between WIN-START and WIN-END."
                 (setq line-start (1+ lvl-line))
                 (forward-line 1)
                 (setq draw-start-pos (point)))))
-                
+
           (when (> line-col indent-guide-threshold)
             ;; decide line-end
             (save-excursion
@@ -439,7 +436,7 @@ clipped to the window between WIN-START and WIN-END."
                     (t
                      (skip-chars-backward "\s\t\n")
                      (setq line-end (line-number-at-pos)))))
-            
+
             ;; draw line, walk down from start-pos to line-end
             (save-excursion
               (goto-char draw-start-pos)
