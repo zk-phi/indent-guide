@@ -1,4 +1,4 @@
-;;; indent-guide.el --- show vertical lines to guide indentation
+;;; indent-guide.el --- show vertical lines to guide indentation -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2013- zk_phi
 
@@ -18,7 +18,7 @@
 
 ;; Author: zk_phi
 ;; URL: http://zk-phi.github.io/
-;; Version: 2.4
+;; Version: 3.0
 
 ;;; Commentary:
 
@@ -71,12 +71,13 @@
 ;; 2.3.0 use regexp search to find the beginning of level
 ;; 2.3.1 add option "indent-guide-lispy-modes"
 ;; 2.4.0 add option "indent-guide-char-top" and "-bottom"
+;; 3.0.0 single O(V) forward scan for all guides in recursive mode
 
 ;;; Code:
 
 (require 'cl-lib)
 
-(defconst indent-guide-version "2.4.0")
+(defconst indent-guide-version "3.0.0")
 
 ;; * customs
 
@@ -145,6 +146,11 @@ blocks are NOT placed at beginning of line."
 
 (defvar indent-guide--timer-object nil)
 
+(defcustom indent-guide-draw-on-blank-lines t
+  "When non-nil, draw guide lines on blank lines."
+  :type 'boolean
+  :group 'indent-guide)
+
 ;; * utilities
 
 (defun indent-guide--indentation-candidates (level)
@@ -210,119 +216,238 @@ the point.  When no such points are found, just return nil."
      (t indent-guide-char)))
   )
 
+;;; single-pass recursive mode
+
+;; NOTE(vmargb): In recursive mode, the old approach recursively called
+;; `indent-guide-show` for every indentation depth D. Each frame ran a backward
+;; regex search (B lines) and a forward viewport scan (V lines), giving O(D * (B+V))
+;; which causes editor stutter in deeply nested files.
+;; The new approach is a single bacward scan B to build a *stack* of open blocks
+;; and a single forward scan over V visible lines in the viewport giving only O(B+V)
+(defun indent-guide--compute-guides (win-start win-end)
+  "Return guides for the chain of blocks enclosing point.
+Each guide is (COL LINE-START LINE-END), sorted by ascending COL,
+clipped to the window between WIN-START and WIN-END."
+  (let* ((win-start-line (line-number-at-pos win-start))
+         (win-end-line   (line-number-at-pos win-end))
+         (cur-line       (line-number-at-pos))
+         (lispy          (memq major-mode indent-guide-lispy-modes))
+         (ancestors nil)                ; ((COL . PARENT-LINE) ...)
+         (guides nil)
+         (emit (lambda (a end) ;; helper function to clip guides to visible viewport
+                 (let ((s (max (1+ (cdr a)) win-start-line))
+                       (e (min end win-end-line)))
+                   (when (<= s e)
+                     (push (list (car a) s e) guides))))))
+    ;; Backward pass: walk up from current line to find chain of parent lines
+    ;; track shrinking indendation levels to build a stack of open blocks
+    (save-excursion
+      (back-to-indentation)
+      (let ((min-ind (if (not (eolp))
+                         (current-column)
+                       (max (save-excursion
+                              (skip-chars-forward " \t\n")
+                              (current-column))
+                            (save-excursion
+                              (skip-chars-backward " \t\n")
+                              (back-to-indentation)
+                              (current-column)))))
+            (line cur-line))
+        (beginning-of-line)
+        (while (and (> min-ind 0) (not (bobp)))
+          (forward-line -1)
+          (setq line (1- line))
+          (unless (looking-at "[ \t]*$")
+            (let ((ind (current-indentation)))
+              (when (< ind min-ind)
+                ;; found a parent block, push it to ancestor stack
+                (push (cons ind line) ancestors)
+                (setq min-ind ind)))))
+        (setq ancestors (nreverse ancestors)))) ; innermost first
+
+    ;; Forward pass: find where each enclosing block ends in the viewport
+    ;; if hit a line with lesser or equal indent to an open block, we know that block has ended
+    (when ancestors
+      (save-excursion
+        (beginning-of-line)
+        (let ((open ancestors)
+              (line cur-line)
+              (last-nb cur-line)
+              (last-line cur-line))
+          (while (and open (<= line win-end-line))
+            (setq last-line line)
+            (unless (looking-at "[ \t]*$")
+              (let ((ind (current-indentation)))
+                (while (and open (>= (caar open) ind))
+                  (funcall emit (pop open)
+                           (if lispy last-nb (1- line)))))
+              (setq last-nb line))
+            (if (or (eobp) (/= 0 (forward-line 1)))
+                (setq line (1+ win-end-line)) ; stop
+              (setq line (1+ line))))
+          ;; cleanup: blocks still open at end of viewport are closed
+          (dolist (a open)
+            (funcall emit a (if lispy last-nb last-line))))))
+    ;; make-overlay's append logic needs columns drawn left to right
+    (sort guides (lambda (a b) (< (car a) (car b))))))
+
 ;; * generate guides
 
 ;;; NOTE(arka): extra `line-start` and `line-end` are parameters added for decorated guide line
 (defun indent-guide--make-overlay (line col line-start line-end)
-  "draw line at (line, col)"
+  "draw line at (line, col). Point MUST already be at the beginning of LINE."
   (let (diff string ov prop)
     (save-excursion
-      ;; try to goto (line, col)
-      (goto-char (point-min))
-      (forward-line (1- line))
-      (move-to-column col)
-      ;; calculate difference from the actual col
-      (setq diff (- col (current-column)))
-      ;; make overlay or not
-      (cond ((and (eolp) (<= 0 diff))   ; the line is too short
-             ;; <-line-width->  <-diff->
-             ;;               []        |
-             (if (setq ov (cl-some
-                           (lambda (ov)
-                             (when (eq (overlay-get ov 'category) 'indent-guide)
-                               ov))
-                           (overlays-at (point))))
-                 ;; we already have an overlay here => append to the existing overlay
-                 ;; (important when "recursive" is enabled)
-                 (setq string (let ((str (overlay-get ov 'before-string)))
-                                (concat str
-                                        (make-string (- diff (length str)) ?\s)
-                                        ;;; NOTE(arka): automatic indentaiton guide character selection
-                                        ;;; based on line number count.
-                                        (propertize (indent-guide--choose-char line line-start line-end)
-                                                    'face 'indent-guide-face)))
-                       prop   'before-string)
-               (setq string (concat (make-string diff ?\s)
-                                    (propertize (indent-guide--choose-char line line-start line-end)
-                                                'face 'indent-guide-face))
-                     prop   'before-string
-                     ov     (make-overlay (point) (point)))))
-            ((< diff 0)                 ; the column is inside a tab
-             ;;  <---tab-width-->
-             ;;      <-(- diff)->
-             ;;     |            []
-             (if (setq ov (cl-some
-                           (lambda (ov)
-                             (when (eq (overlay-get ov 'category) 'indent-guide)
-                               ov))
-                           (overlays-in (1- (point)) (point))))
-                 ;; we already have an overlay here => modify the existing overlay
-                 ;; (important when "recursive" is enabled)
-                 (setq string (let ((str (overlay-get ov 'display)))
-                                (aset str (+ 1 tab-width diff) ?|)
-                                str)
-                       prop   'display)
-               (setq string (concat (make-string (+ tab-width diff) ?\s)
-                                    (propertize (indent-guide--choose-char line line-start line-end)
+      ;; Check our new custom toggle before skipping blank lines
+      (when (or indent-guide-draw-on-blank-lines
+                (not (looking-at "[ \t]*$"))) ; only on non-blank lines
+        ;; try to goto (line, col)
+        (move-to-column col)
+        ;; calculate difference from the actual col
+        (setq diff (- col (current-column)))
+        ;; make overlay or not
+        (cond ((and (eolp) (<= 0 diff))   ; the line is too short
+               ;; <-line-width->  <-diff->
+               ;;               []        |
+               (if (setq ov (cl-some
+                             (lambda (ov)
+                               (when (eq (overlay-get ov 'category) 'indent-guide)
+                                 ov))
+                             (overlays-at (point))))
+                   ;; we already have an overlay here => append to the existing overlay
+                   ;; (important when "recursive" is enabled)
+                   (setq string (let ((str (overlay-get ov 'before-string)))
+                                  (concat str
+                                          (make-string (- diff (length str)) ?\s)
+                                          ;;; NOTE(arka): automatic indentaiton guide character selection
+                                          ;;; based on line number count.
+                                          (propertize (indent-guide--choose-char line line-start line-end)
+                                                      'face 'indent-guide-face)))
+                         prop   'before-string)
+                 (setq string (concat (make-string diff ?\s)
+                                      (propertize (indent-guide--choose-char line line-start line-end)
+                                                  'face 'indent-guide-face))
+                       prop   'before-string
+                       ov     (make-overlay (point) (point)))))
+              ((< diff 0)                 ; the column is inside a tab
+               ;;  <---tab-width-->
+               ;;      <-(- diff)->
+               ;;     |            []
+               (if (setq ov (cl-some
+                             (lambda (ov)
+                               (when (eq (overlay-get ov 'category) 'indent-guide)
+                                 ov))
+                             (overlays-in (1- (point)) (point))))
+                   ;; we already have an overlay here => modify the existing overlay
+                   ;; (important when "recursive" is enabled)
+                   (setq string (let ((str (overlay-get ov 'display)))
+                                  (aset str (+ 1 tab-width diff) ?|)
+                                  str)
+                         prop   'display)
+                 (setq string (concat (make-string (+ tab-width diff) ?\s)
+                                      (propertize (indent-guide--choose-char line line-start line-end)
+                                                  'face 'indent-guide-face)
+                                      (make-string (1- (- diff)) ?\s))
+                       prop   'display
+                       ov     (make-overlay (point) (1- (point))))))
+              ((looking-at "\t")          ; okay but looking at tab
+               ;;    <-tab-width->
+               ;; [|]
+               (setq string (concat (propertize (indent-guide--choose-char line line-start line-end)
                                                 'face 'indent-guide-face)
-                                    (make-string (1- (- diff)) ?\s))
+                                    (make-string (1- tab-width) ?\s))
                      prop   'display
-                     ov     (make-overlay (point) (1- (point))))))
-            ((looking-at "\t")          ; okay but looking at tab
-             ;;    <-tab-width->
-             ;; [|]
-             (setq string (concat (propertize (indent-guide--choose-char line line-start line-end)
-                                              'face 'indent-guide-face)
-                                  (make-string (1- tab-width) ?\s))
-                   prop   'display
-                   ov     (make-overlay (point) (1+ (point)))))
-            (t                          ; okay and looking at a space
-             (setq string (propertize (indent-guide--choose-char line line-start line-end)
-                                      'face 'indent-guide-face)
-                   prop   'display
-                   ov     (make-overlay (point) (1+ (point))))))
-      (when ov
-        (overlay-put ov 'category 'indent-guide)
-        (overlay-put ov prop string)))))
+                     ov     (make-overlay (point) (1+ (point)))))
+              (t                          ; okay and looking at a space
+               (setq string (propertize (indent-guide--choose-char line line-start line-end)
+                                        'face 'indent-guide-face)
+                     prop   'display
+                     ov     (make-overlay (point) (1+ (point))))))
+        (when ov
+          (overlay-put ov 'category 'indent-guide)
+          (overlay-put ov prop string))))))
 
+;; NOTE(vmargb): indent-guide-show now branches on indent-guide-recursive.
+;; In recursive mode it uses indent-guide--compute-guides (single forward
+;; scan of the viewport) for all visible blocks
 (defun indent-guide-show ()
+  "Show indent-guide lines, for both recursive and non-recursive."
   (interactive)
   ;;; NOTE(arka): redraw only when needed
   (unless (active-minibuffer-window)
-    (let ((win-start (window-start))
-          (win-end (window-end nil t))
-          line-col line-start line-end)
+    (let* ((win-start (window-start))
+           (win-end (window-end nil t))
+           (win-start-line (line-number-at-pos win-start))
+           (win-end-line (line-number-at-pos win-end))
+           line-col line-start line-end)
       ;;; only clear overlays in the visible viewport
       (indent-guide-remove win-start win-end)
-      ;; decide line-col, line-start
-      (save-excursion
-        (indent-guide--beginning-of-level)
-        (setq line-col (current-column)
-              line-start (max (1+ (line-number-at-pos))
-                              (line-number-at-pos win-start)))
-        ;; if recursive draw is enabled and (line-col > 0), recurse
-        ;; into lower level.
-        (when (and indent-guide-recursive (> line-col 0))
-          (indent-guide-show)))
-      (when (> line-col indent-guide-threshold)
-        ;; decide line-end
-        (save-excursion
-          (while (and (progn (back-to-indentation)
-                             (or (< line-col (current-column)) (eolp)))
-                      (forward-line 1)
-                      (not (eobp))
-                      (<= (point) win-end)))
-          (cond ((< line-col (current-column))
-                 (setq line-end (line-number-at-pos)))
-                ((not (memq major-mode indent-guide-lispy-modes))
-                 (setq line-end (1- (line-number-at-pos))))
-                (t
-                 (skip-chars-backward "\s\t\n")
-                 (setq line-end (line-number-at-pos)))))
-        ;; draw line
-        (dotimes (tmp (- (1+ line-end) line-start))
-          (indent-guide--make-overlay (+ line-start tmp) line-col line-start line-end))
-        (remove-overlays (point) (point) 'category 'indent-guide)))))
+
+      (if indent-guide-recursive
+          (progn
+            ;; single-pass, all guides visible in the viewport
+            (let ((guides (indent-guide--compute-guides win-start win-end)))
+              ;; walk down the viewport exactly once.
+              (save-excursion
+                (goto-char win-start)
+                (beginning-of-line)
+                (let ((ln win-start-line))
+                  (while (<= ln win-end-line)
+                    ;; for the current line, apply all guides that intersect it
+                    (dolist (g guides)
+                      (let ((col    (nth 0 g))
+                            (lstart (nth 1 g))
+                            (lend   (nth 2 g)))
+                        (when (and (> col indent-guide-threshold)
+                                   (>= ln lstart)
+                                   (<= ln lend))
+                          (indent-guide--make-overlay ln col lstart lend))))
+                    (forward-line 1)
+                    (setq ln (1+ ln)))))
+              (remove-overlays (point) (point) 'category 'indent-guide)))
+
+        ;; original non-recursive path (unchanged logic, optimized rendering)
+        (let (draw-start-pos)
+          ;; decide line-col, line-start
+          (save-excursion
+            (indent-guide--beginning-of-level)
+            (setq line-col (current-column))
+            ;; Find exactly where to start drawing without point-min recounting
+            (let ((lvl-line (line-number-at-pos)))
+              (if (>= win-start-line (1+ lvl-line))
+                  (progn
+                    (setq line-start win-start-line)
+                    (goto-char win-start)
+                    (beginning-of-line)
+                    (setq draw-start-pos (point)))
+                (setq line-start (1+ lvl-line))
+                (forward-line 1)
+                (setq draw-start-pos (point)))))
+                
+          (when (> line-col indent-guide-threshold)
+            ;; decide line-end
+            (save-excursion
+              (while (and (progn (back-to-indentation)
+                                 (or (< line-col (current-column)) (eolp)))
+                          (forward-line 1)
+                          (not (eobp))
+                          (<= (point) win-end)))
+              (cond ((< line-col (current-column))
+                     (setq line-end (line-number-at-pos)))
+                    ((not (memq major-mode indent-guide-lispy-modes))
+                     (setq line-end (1- (line-number-at-pos))))
+                    (t
+                     (skip-chars-backward "\s\t\n")
+                     (setq line-end (line-number-at-pos)))))
+            
+            ;; draw line, walk down from start-pos to line-end
+            (save-excursion
+              (goto-char draw-start-pos)
+              (dotimes (tmp (- (1+ line-end) line-start))
+                (let ((ln (+ line-start tmp)))
+                  (indent-guide--make-overlay ln line-col line-start line-end))
+                (forward-line 1)))
+            (remove-overlays (point) (point) 'category 'indent-guide)))))))
 
 ;; use built-in `remove-overlays'
 (defun indent-guide-remove (&optional beg end)
