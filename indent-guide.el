@@ -224,7 +224,7 @@ the point.  When no such points are found, just return nil."
 ;; which causes editor stutter in deeply nested files.
 ;; The new approach is a single bacward scan B to build a *stack* of open blocks
 ;; and a single forward scan over V visible lines in the viewport giving only O(B+V)
-(defun indent-guide--compute-guides (win-start win-end)
+(defun indent-guide--compute-recursive-guides (win-start win-end)
   "Return guides for the chain of blocks enclosing point.
 Each guide is (COL LINE-START LINE-END), sorted by ascending COL,
 clipped to the window between WIN-START and WIN-END."
@@ -368,8 +368,8 @@ clipped to the window between WIN-START and WIN-END."
           (overlay-put ov prop string))))))
 
 ;; NOTE(vmargb): indent-guide-show now branches on indent-guide-recursive.
-;; In recursive mode it uses indent-guide--compute-guides (single forward
-;; scan of the viewport) for all visible blocks
+;; In recursive mode it uses indent-guide--compute-recursive-guides (single
+;; forward scan of the viewport) for all visible blocks
 (defun indent-guide-show ()
   "Show indent-guide lines, for both recursive and non-recursive."
   (interactive)
@@ -385,7 +385,7 @@ clipped to the window between WIN-START and WIN-END."
 
       (if indent-guide-recursive
           ;; single-pass, all guides visible in the viewport
-          (let ((guides (indent-guide--compute-guides win-start win-end)))
+          (let ((guides (indent-guide--compute-recursive-guides win-start win-end)))
             ;; walk down the viewport exactly once.
             (save-excursion
               (goto-char win-start)
