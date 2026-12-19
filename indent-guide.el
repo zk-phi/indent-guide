@@ -153,58 +153,6 @@ blocks are NOT placed at beginning of line."
 
 ;; * utilities
 
-(defun indent-guide--indentation-candidates (level)
-  "*Internal function for `indent-guide--beginning-of-level'."
-  (cond ((<= level 0)
-         (list ""))
-        ((>= level tab-width)
-         (let ((ntabs (/ level tab-width))
-               (nspaces (mod level tab-width)))
-           (cons (concat (make-string ntabs ?\t)
-                         (make-string nspaces ?\s))
-                 (cons (make-string level ?\s)
-                       (indent-guide--indentation-candidates (1- level))))))
-        (t
-         (cons (make-string level ?\s)
-               (indent-guide--indentation-candidates (1- level))))))
-
-;; Note(vmargb): `indent-guide--beginning-of-level' is called repeatedly
-;; even within the same indentation level when the cursor is moved around
-;; so we cache and reuse it until the user changes to another indent level
-(defvar-local indent-guide--regex-cache nil
-"Stores the last computed regex with the inputs used to build it.
-Format: ((BASE-LEVEL . TAB-WIDTH) . REGEX-STRING).")
-
-(defun indent-guide--beginning-of-level ()
-  "Move to the beginning of current indentation level and return
-the point.  When no such points are found, just return nil."
-  (back-to-indentation)
-  (let* ((base-level (if (not (eolp))
-                         (current-column)
-                       (max (save-excursion
-                              (skip-chars-forward " \t\n")
-                              (current-column))
-                            (save-excursion
-                              (skip-chars-backward " \t\n")
-                              (back-to-indentation)
-                              (current-column)))))
-         (cache-key (cons base-level tab-width)) ; key: indent depth & tab width
-         ;; check if current inputs match regex-cache
-         (regex (if (equal (car indent-guide--regex-cache) cache-key)
-                    (cdr indent-guide--regex-cache) ; reuse regex string
-                  ; recompute regex
-                  (let ((candidates (indent-guide--indentation-candidates
-                                     (1- base-level))))
-                    (setq indent-guide--regex-cache
-                          (cons cache-key
-                                (concat "^"
-                                        (regexp-opt candidates t)
-                                        "[^ \t\n]")))
-                    (cdr indent-guide--regex-cache)))))
-    (unless (zerop base-level)
-      (and (search-backward-regexp regex nil t)
-           (goto-char (match-end 1))))))
-
 ;;; NOTE(arka): custom fn for decorated guide line
 (defun indent-guide--choose-char (line line-start line-end)
   "Return the appropriate guide character for LINE."
@@ -216,15 +164,13 @@ the point.  When no such points are found, just return nil."
      (t indent-guide-char)))
   )
 
-;;; single-pass recursive mode
-
 ;; NOTE(vmargb): In recursive mode, the old approach recursively called
 ;; `indent-guide-show` for every indentation depth D. Each frame ran a backward
 ;; regex search (B lines) and a forward viewport scan (V lines), giving O(D * (B+V))
 ;; which causes editor stutter in deeply nested files.
 ;; The new approach is a single bacward scan B to build a *stack* of open blocks
 ;; and a single forward scan over V visible lines in the viewport giving only O(B+V)
-(defun indent-guide--compute-recursive-guides (win-start win-end)
+(defun indent-guide--compute-guides (win-start win-end &optional recursive)
   "Return guides for the chain of blocks enclosing point.
 Each guide is (COL LINE-START LINE-END), sorted by ascending COL,
 clipped to the window between WIN-START and WIN-END."
@@ -262,9 +208,8 @@ clipped to the window between WIN-START and WIN-END."
               (when (< ind min-ind)
                 ;; found a parent block, push it to ancestor stack
                 (push (cons ind line) ancestors)
-                (setq min-ind ind)))))
+                (setq min-ind (if recursive ind 0))))))
         (setq ancestors (nreverse ancestors)))) ; innermost first
-
     ;; Forward pass: find where each enclosing block ends in the viewport
     ;; if hit a line with lesser or equal indent to an open block, we know that block has ended
     (when ancestors
@@ -367,9 +312,6 @@ clipped to the window between WIN-START and WIN-END."
           (overlay-put ov 'category 'indent-guide)
           (overlay-put ov prop string))))))
 
-;; NOTE(vmargb): indent-guide-show now branches on indent-guide-recursive.
-;; In recursive mode it uses indent-guide--compute-recursive-guides (single
-;; forward scan of the viewport) for all visible blocks
 (defun indent-guide-show ()
   "Show indent-guide lines, for both recursive and non-recursive."
   (interactive)
@@ -379,72 +321,24 @@ clipped to the window between WIN-START and WIN-END."
            (win-end (window-end nil t))
            (win-start-line (line-number-at-pos win-start))
            (win-end-line (line-number-at-pos win-end))
-           line-col line-start line-end)
+           (guides (indent-guide--compute-guides win-start win-end indent-guide-recursive)))
       ;;; only clear overlays in the visible viewport
       (indent-guide-remove win-start win-end)
-
-      (if indent-guide-recursive
-          ;; single-pass, all guides visible in the viewport
-          (let ((guides (indent-guide--compute-recursive-guides win-start win-end)))
-            ;; walk down the viewport exactly once.
-            (save-excursion
-              (goto-char win-start)
-              (beginning-of-line)
-              (let ((ln win-start-line))
-                (while (<= ln win-end-line)
-                  ;; for the current line, apply all guides that intersect it
-                  (dolist (g guides)
-                    (cl-destructuring-bind (col lstart lend) g
-                      (when (and (> col indent-guide-threshold)
-                                 (>= ln lstart)
-                                 (<= ln lend))
-                        (indent-guide--make-overlay ln col lstart lend))))
-                  (forward-line 1)
-                  (setq ln (1+ ln)))))
-            (remove-overlays (point) (point) 'category 'indent-guide))
-
-        ;; original non-recursive path (unchanged logic, optimized rendering)
-        (let (draw-start-pos)
-          ;; decide line-col, line-start
-          (save-excursion
-            (indent-guide--beginning-of-level)
-            (setq line-col (current-column))
-            ;; Find exactly where to start drawing without point-min recounting
-            (let ((lvl-line (line-number-at-pos)))
-              (if (>= win-start-line (1+ lvl-line))
-                  (progn
-                    (setq line-start win-start-line)
-                    (goto-char win-start)
-                    (beginning-of-line)
-                    (setq draw-start-pos (point)))
-                (setq line-start (1+ lvl-line))
-                (forward-line 1)
-                (setq draw-start-pos (point)))))
-
-          (when (> line-col indent-guide-threshold)
-            ;; decide line-end
-            (save-excursion
-              (while (and (progn (back-to-indentation)
-                                 (or (< line-col (current-column)) (eolp)))
-                          (forward-line 1)
-                          (not (eobp))
-                          (<= (point) win-end)))
-              (cond ((< line-col (current-column))
-                     (setq line-end (line-number-at-pos)))
-                    ((not (memq major-mode indent-guide-lispy-modes))
-                     (setq line-end (1- (line-number-at-pos))))
-                    (t
-                     (skip-chars-backward "\s\t\n")
-                     (setq line-end (line-number-at-pos)))))
-
-            ;; draw line, walk down from start-pos to line-end
-            (save-excursion
-              (goto-char draw-start-pos)
-              (dotimes (tmp (- (1+ line-end) line-start))
-                (let ((ln (+ line-start tmp)))
-                  (indent-guide--make-overlay ln line-col line-start line-end))
-                (forward-line 1)))
-            (remove-overlays (point) (point) 'category 'indent-guide)))))))
+      (save-excursion
+        (goto-char win-start)
+        (beginning-of-line)
+        (let ((ln win-start-line))
+          (while (<= ln win-end-line)
+            ;; for the current line, apply all guides that intersect it
+            (dolist (g guides)
+              (cl-destructuring-bind (col lstart lend) g
+                (when (and (> col indent-guide-threshold)
+                           (>= ln lstart)
+                           (<= ln lend))
+                  (indent-guide--make-overlay ln col lstart lend))))
+            (forward-line 1)
+            (setq ln (1+ ln)))))
+      (remove-overlays (point) (point) 'category 'indent-guide))))
 
 ;; use built-in `remove-overlays'
 (defun indent-guide-remove (&optional beg end)
